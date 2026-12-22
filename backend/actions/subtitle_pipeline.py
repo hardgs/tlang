@@ -13,6 +13,9 @@ Stdout reports simple progress lines ("subtitle: ...") for the Actions log.
 """
 import argparse
 import json
+import hmac
+import hashlib
+import base64
 import os
 import re
 import subprocess
@@ -65,7 +68,38 @@ def parse_srt(srt: str):
     return cues
 
 
+AI = {}
+
+
+def load_ai(value: str) -> str:
+    """Settings arrive as cfg:<base64 json>; a plain value is a Groq key."""
+    global CHUNK_SECONDS
+    if not value.startswith("cfg:"):
+        return value
+    AI.update(json.loads(base64.b64decode(value[4:])))
+    if AI.get("asr") == "cloudflare":
+        CHUNK_SECONDS = 120  # small uploads for the Worker
+    return AI.get("groq") or os.environ.get("GROQ_API_KEY", "")
+
+
+def route(req):
+    asr = req.full_url.endswith("/audio/transcriptions")
+    kind = AI.get("asr" if asr else "llm", "groq")
+    if kind == "cloudflare":
+        sig = hmac.new(os.environ["NIVA_INTERNAL_SECRET"].encode(),
+                       hashlib.sha256(req.data).hexdigest().encode(), hashlib.sha256).digest()
+        return urllib.request.Request(os.environ["NIVA_WORKER_URL"] + "/internal/ai", data=req.data, headers={
+            "Content-Type": req.get_header("Content-type"), "User-Agent": "niva-runner",
+            "x-niva-signature": base64.urlsafe_b64encode(sig).decode().rstrip("=")})
+    if kind == "openai" and not asr:
+        body = dict(json.loads(req.data), model=AI["model"])
+        return urllib.request.Request(AI["host"] + "/chat/completions", data=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + AI.get("key", "")})
+    return req
+
+
 def http(req: urllib.request.Request, timeout: int, retries: int = 3):
+    req = route(req)
     last = None
     for attempt in range(retries):
         try:
@@ -272,6 +306,8 @@ def main() -> int:
     ap.add_argument("--transcript-out", default=None,
                     help="also write {time_ms, text} JSONL per ASR chunk (transcript search)")
     args = ap.parse_args()
+    args.groq_key = load_ai(args.groq_key)
+    args.target = AI.get("target") or args.target
 
     workdir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(workdir, exist_ok=True)
