@@ -28,7 +28,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CHUNK = 32 * 1024 * 1024  # must be a multiple of 256 KiB
+_opener = urllib.request.build_opener()
+_opener.addheaders = [("User-Agent", "niva-runner/1.0")]
+urllib.request.install_opener(_opener)
+
+CHUNK = 64 * 1024 * 1024  # must be a multiple of 256 KiB
 TOKEN_MAX_AGE = 40 * 60   # refresh the session well before the 1 h expiry
 DRIVE = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
