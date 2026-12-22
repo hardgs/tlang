@@ -61,6 +61,9 @@ jobs:
       - name: Report running
         run: bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" acquire running 0.05 "runner started"
 
+      - name: Check Google Drive
+        run: python3 backend/actions/niva_drive.py check 2> >(tee -a "$RUNNER_TEMP/niva.log" >&2)
+
       # ---- download: torrent (aria2c, seed disabled) or Usenet (nzbget) ----
       # StartJob's `source` field selects the path; torrent is unchanged, the
       # Usenet branch is new (UPDATE 9b). Usenet failure falls back to a
