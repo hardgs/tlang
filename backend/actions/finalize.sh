@@ -48,7 +48,7 @@ if [ -n "$EPISODE" ] && [ "$EPISODE" != "null" ]; then
 fi
 
 BODY=$(jq -n --arg j "$J" --arg t "$T" --argjson files "$FILES" --argjson title "$TITLE" \
-  '{jobId:$j, status:"done", stage:"finalize", progress:1, detail:"library updated",
+  '{jobId:$j, status:(if env.PARTIAL == "1" then "running" else "done" end), stage:"finalize", progress:1, detail:"library updated",
     titleId:$t, files:$files, title:$title}')
 
 SIG=$(printf '%s' "$BODY" \
