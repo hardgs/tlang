@@ -33,7 +33,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      episodes: ${{ steps.p.outputs.episodes }}
+    env:
+      P: ${{ toJSON(github.event.client_payload) }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: |
+          command -v aria2c >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq aria2; }
+          echo "episodes=$(python3 backend/actions/plan_episodes.py | tail -n 1)" >> "$GITHUB_OUTPUT"
   run:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        ep: ${{ fromJSON(needs.plan.outputs.episodes) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
@@ -46,6 +64,15 @@ jobs:
       P: ${{ toJSON(github.event.client_payload) }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select this episode
+        if: ${{ matrix.ep.index > 0 }}
+        env:
+          EP_INDEX: ${{ matrix.ep.index }}
+          EP_NAME: ${{ matrix.ep.name }}
+          EP_RELEASE: ${{ matrix.ep.release }}
+        run: |
+          { echo "P=$(jq -c --argjson i "$EP_INDEX" --arg n "$EP_NAME" --arg r "$EP_RELEASE" '. + {fileIndex:$i, fileName:$n, releaseName:$r}' <<<"$P")"; echo "PARTIAL=1"; } >> "$GITHUB_ENV"
 
       - name: Install tools
         run: |
@@ -135,6 +162,8 @@ jobs:
         run: |
           set -euo pipefail
           ORIG=$(find work -type f \( -name '*.mp4' -o -name '*.mkv' -o -name '*.m4v' -o -name '*.webm' \) -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
+          WANT="$(jq -r '.fileName // ""' <<<"$P")"  # neighbours of a selected file are partial
+          [ -n "$WANT" ] && ORIG=$(find work -type f | grep -F "/$(basename "$WANT")" | head -1)
           if [ -z "$ORIG" ]; then echo "no media file found" >&2; exit 1; fi
           echo "picked: $ORIG"
           MEDIA="$ORIG"
@@ -382,3 +411,21 @@ jobs:
         run: |
           export LOG_TAIL="$(tail -c 8000 "$RUNNER_TEMP/niva.log" 2>/dev/null | tr '\r' '\n' | tail -n 40)"
           bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" finalize failed 1.0 "runner failed" "open Logs for details"
+
+  done:
+    needs: [plan, run]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      NIVA_WORKER_URL: ${{ secrets.NIVA_WORKER_URL }}
+      NIVA_INTERNAL_SECRET: ${{ secrets.INTERNAL_HMAC_SECRET }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      USENET_HOST: ${{ secrets.USENET_HOST }}
+      USENET_USER: ${{ secrets.USENET_USER }}
+      USENET_PASS: ${{ secrets.USENET_PASS }}
+      P: ${{ toJSON(github.event.client_payload) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if [ "${{ needs.run.result }}" = "success" ]; then S=done; D="library updated"; else S=failed; D="some episodes failed: Retry"; fi
+          bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" finalize "$S" 1.0 "$D"
