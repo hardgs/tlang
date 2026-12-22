@@ -134,6 +134,7 @@ def find_existing(sess: Session, name: str, parent_id: str):
 def ensure_subfolder(sess: Session, name: str) -> str:
     """UPDATE 13 — find-or-create a per-title subfolder under the Niva Media
     root, so every track of one movie lives in one Drive folder."""
+    sess.auth()  # loads token, folder_id and files; must happen before they are read
     hit = find_existing(sess, name, sess.folder_id)
     if hit:
         return hit
@@ -153,6 +154,7 @@ def ensure_subfolder(sess: Session, name: str) -> str:
 
 
 def upload(sess: Session, path: str, name: str, folder: str = "") -> dict:
+    sess.auth()  # loads token, folder_id and files; must happen before they are read
     total = os.path.getsize(path)
     mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
     if name.lower().endswith(".srt"):
@@ -223,6 +225,7 @@ def upload(sess: Session, path: str, name: str, folder: str = "") -> dict:
 # ---------------------------------------------------------------- download
 
 def download(sess: Session, title_id: str, out_dir: str, exts) -> list:
+    sess.auth()  # loads token, folder_id and files; must happen before they are read
     os.makedirs(out_dir, exist_ok=True)
     got = []
     for f in sess.files:
