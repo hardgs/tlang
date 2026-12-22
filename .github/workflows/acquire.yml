@@ -139,8 +139,11 @@ jobs:
           echo "picked: $ORIG"
           MEDIA="$ORIG"
           if [[ "$MEDIA" == *.mkv ]]; then
-            if ffmpeg -y -loglevel error -i "$MEDIA" -c copy work/remuxed.mp4; then
-              MEDIA=work/remuxed.mp4
+            # keep the release name; subtitles are exported separately (MP4 rejects them)
+            mkdir -p work/remux
+            OUT_MP4="work/remux/$(basename "${MEDIA%.mkv}").mp4"
+            if ffmpeg -y -loglevel error -i "$MEDIA" -map 0:v:0 -map "0:a?" -c copy -movflags +faststart "$OUT_MP4"; then
+              MEDIA="$OUT_MP4"
               echo "remuxed to MP4 (stream copy)"
             else
               echo "remux failed, keeping original container"
