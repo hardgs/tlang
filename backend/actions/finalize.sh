@@ -55,7 +55,7 @@ SIG=$(printf '%s' "$BODY" \
   | openssl dgst -sha256 -hmac "$NIVA_INTERNAL_SECRET" -binary \
   | openssl base64 -A | tr '+/' '-_' | tr -d '=')
 
-curl -fsS -X POST "$NIVA_WORKER_URL/internal/job-update" \
+curl -fsS --retry 3 -X POST "$NIVA_WORKER_URL/internal/job-update" \
   -H "content-type: application/json" \
   -H "x-niva-signature: $SIG" \
   -d "$BODY"
