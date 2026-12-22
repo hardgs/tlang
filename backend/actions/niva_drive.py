@@ -23,6 +23,7 @@ import json
 import mimetypes
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -94,7 +95,7 @@ class Session:
         return {"authorization": f"Bearer {self.token}"}
 
 
-def _open(req, retries=6):
+def _open(req, retries=6, sess=None):
     """urlopen with exponential backoff on 5xx / 429 / network errors."""
     for attempt in range(retries):
         try:
@@ -102,9 +103,16 @@ def _open(req, retries=6):
         except urllib.error.HTTPError as e:
             if e.code == 308:
                 return e  # resumable-upload "keep going"
+            if e.code == 401 and sess and attempt < retries - 1:
+                sess.refresh()  # Apps Script tokens can expire early
+                req.add_header("Authorization", sess.auth()["authorization"])
+                continue
             if e.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                 time.sleep(min(2 ** attempt, 30))
                 continue
+            if e.code != 403:
+                body = e.read().decode("utf-8", "replace")[:600]
+                print(f"Drive HTTP {e.code} on {req.get_method()} {req.full_url.split('?')[0]}: {body}", file=sys.stderr, flush=True)
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if attempt == retries - 1:
@@ -116,8 +124,9 @@ def _open(req, retries=6):
 
 def find_existing(sess: Session, name: str, parent_id: str):
     q = f"name = '{q_escape(name)}' and '{parent_id}' in parents and trashed = false"
-    url = f"{DRIVE}/files?" + urllib.parse.urlencode({"q": q, "fields": "files(id)", "pageSize": 1})
-    with _open(urllib.request.Request(url, headers=sess.auth())) as r:
+    url = f"{DRIVE}/files?" + urllib.parse.urlencode({"q": q, "fields": "files(id)", "pageSize": 1,
+                                                "supportsAllDrives": "true", "includeItemsFromAllDrives": "true"})
+    with _open(urllib.request.Request(url, headers=sess.auth()), sess=sess) as r:
         files = json.load(r).get("files", [])
     return files[0]["id"] if files else None
 
@@ -139,7 +148,7 @@ def ensure_subfolder(sess: Session, name: str) -> str:
         method="POST",
         headers={**sess.auth(), "content-type": "application/json; charset=UTF-8"},
     )
-    with _open(req) as r:
+    with _open(req, sess=sess) as r:
         return json.load(r)["id"]
 
 
@@ -169,12 +178,12 @@ def upload(sess: Session, path: str, name: str, folder: str = "") -> dict:
             "x-upload-content-length": str(total),
         },
     )
-    with _open(init) as r:
+    with _open(init, sess=sess) as r:
         session_url = r.headers["Location"]
 
     if total == 0:  # Drive rejects empty ranges; send an empty body to finish
         req = urllib.request.Request(session_url, data=b"", method="PUT", headers={**sess.auth(), "content-length": "0"})
-        with _open(req) as r:
+        with _open(req, sess=sess) as r:
             data = json.load(r)
         return {"name": name, "driveId": data["id"], "size": 0, "folder": folder}
 
@@ -190,7 +199,7 @@ def upload(sess: Session, path: str, name: str, folder: str = "") -> dict:
                 headers={**sess.auth(), "content-range": f"bytes {start}-{end}/{total}", "content-length": str(len(payload))},
             )
             try:
-                resp = _open(req)
+                resp = _open(req, sess=sess)
             except urllib.error.HTTPError as e:
                 resp = e  # so the 403 quota branch below can run
             code = getattr(resp, "status", None) or getattr(resp, "code", None)
@@ -222,7 +231,7 @@ def download(sess: Session, title_id: str, out_dir: str, exts) -> list:
             continue
         dest = os.path.join(out_dir, os.path.basename(name))
         url = f"{DRIVE}/files/{urllib.parse.quote(f['driveId'])}?alt=media&supportsAllDrives=true"
-        with _open(urllib.request.Request(url, headers=sess.auth())) as r, open(dest, "wb") as out:
+        with _open(urllib.request.Request(url, headers=sess.auth()), sess=sess) as r, open(dest, "wb") as out:
             while True:
                 block = r.read(8 * 1024 * 1024)
                 if not block:
@@ -233,11 +242,24 @@ def download(sess: Session, title_id: str, out_dir: str, exts) -> list:
     return got
 
 
+def check(sess: Session) -> None:
+    """Upload and delete a tiny file, so Drive problems show before a long download."""
+    with tempfile.NamedTemporaryFile(delete=False) as fh:
+        fh.write(b"niva")
+    got = upload(sess, fh.name, ".niva-check")
+    req = urllib.request.Request(f"{DRIVE}/files/{got['driveId']}", method="DELETE", headers=sess.auth())
+    with _open(req, sess=sess):
+        pass
+    os.unlink(fh.name)
+    print("Drive check passed", file=sys.stderr)
+
+
 # ---------------------------------------------------------------- cli
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("check")
     up = sub.add_parser("upload")
     up.add_argument("--file", required=True)
     up.add_argument("--name")
@@ -252,7 +274,9 @@ def main(argv=None) -> int:
     if not worker or not secret:
         raise SystemExit("NIVA_WORKER_URL and NIVA_INTERNAL_SECRET are required")
 
-    if args.cmd == "upload":
+    if args.cmd == "check":
+        check(Session(worker, secret))
+    elif args.cmd == "upload":
         sess = Session(worker, secret)
         print(json.dumps(upload(sess, args.file, args.name or os.path.basename(args.file), args.folder)))
     else:
