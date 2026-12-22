@@ -1,0 +1,367 @@
+name: acquire
+
+# Niva job runner: magnet (or NZB) -> media (+ optional subtitles) -> Google
+# Drive -> callback. Triggered by the Worker via repository_dispatch
+# (event niva-acquire).
+#
+# Required repository secrets:
+#   NIVA_WORKER_URL        https://<your-worker>.workers.dev
+#   INTERNAL_HMAC_SECRET   same value as the Worker secret INTERNAL_HMAC_SECRET
+#   GROQ_API_KEY           optional — subtitles + transcripts
+#   (Google Drive needs no runner secret: the Worker hands out a short-lived
+#    token. The owner connects Drive once at <worker-url>/auth/drive.)
+#   Usenet (UPDATE 9b, optional — flag_usenet_enabled on the Worker side):
+#   USENET_HOST / USENET_USER / USENET_PASS   nzbget credentials — these live
+#   in Actions secrets ONLY; the Worker never sees download credentials.
+#
+# Drive quota (DRIVE REALITY): uploads are serialized and any title is ≤ 8 GiB,
+# trivially under the 5 TB file ceiling. A 403 upload-quota error (750 GB/day
+# per Google account) exits 75 from niva_drive.py: the job is reported back as
+# still queued — never an instant failure — and the Worker's nightly cron
+# re-dispatches it the next day.
+
+on:
+  repository_dispatch:
+    types: [niva-acquire]
+
+permissions:
+  contents: read
+  actions: write # lets a cancelled job stop its own run
+
+concurrency:
+  group: niva-job-${{ github.event.client_payload.jobId }}
+  cancel-in-progress: true
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      NIVA_WORKER_URL: ${{ secrets.NIVA_WORKER_URL }}
+      NIVA_INTERNAL_SECRET: ${{ secrets.INTERNAL_HMAC_SECRET }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      USENET_HOST: ${{ secrets.USENET_HOST }}
+      USENET_USER: ${{ secrets.USENET_USER }}
+      USENET_PASS: ${{ secrets.USENET_PASS }}
+      P: ${{ toJSON(github.event.client_payload) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq aria2 ffmpeg jq
+
+      - name: Watch for cancel
+        env:
+          GH_RUN_TOKEN: ${{ github.token }}
+        run: nohup bash backend/actions/watch-cancel.sh "$(jq -r .jobId <<<"$P")" >/dev/null 2>&1 &
+
+      - name: Report running
+        run: bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" acquire running 0.05 "runner started"
+
+      # ---- download: torrent (aria2c, seed disabled) or Usenet (nzbget) ----
+      # StartJob's `source` field selects the path; torrent is unchanged, the
+      # Usenet branch is new (UPDATE 9b). Usenet failure falls back to a
+      # torrent source for the same title when the payload carries one.
+      - name: Download (torrent, aria2c, seed disabled)
+        if: ${{ (github.event.client_payload.source || 'torrent') != 'newznab' }}
+        run: |
+          mkdir -p work
+          # v17 pack-file pick: the episode picker can pin ONE file inside a
+          # folder torrent (aria2c 1-based --select-file index, hard-validated
+          # at StartJob). When present, download ONLY that file — never the
+          # whole season pack. aria2c applies --select-file after the magnet's
+          # metadata round trip, so the index lines up with the metainfo
+          # `files` list the Worker indexed.
+          IDX="$(jq -r '.fileIndex // 0' <<<"$P")"
+          SELECT=""
+          if [ "$IDX" -gt 0 ] 2>/dev/null; then
+            SELECT="--select-file=$IDX"
+            FNAME="$(jq -r '.fileName // ""' <<<"$P")"
+            echo "pack-file pick: only file #$IDX${FNAME:+ ($FNAME)} of the folder torrent downloads"
+          fi
+          aria2c --seed-time=0 --dir=work --console-log-level=warn --summary-interval=30 \
+            --enable-dht=true --dht-entry-point=router.bittorrent.com:6881 \
+            --follow-torrent=true --bt-save-metadata=true --file-allocation=none \
+            --max-connection-per-server=8 --split=8 \
+            --timeout=60 --connect-timeout=30 --max-tries=8 --retry-wait=15 \
+            --bt-stop-timeout=900 \
+            $SELECT \
+            "$(jq -r .magnet <<<"$P")" > >(tee -a "$RUNNER_TEMP/niva.log") 2>&1
+
+      - name: Download (Usenet via nzbget — UPDATE 9b)
+        if: ${{ (github.event.client_payload.source || 'torrent') == 'newznab' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$USENET_HOST" ]; then
+            echo "usenet not configured (USENET_HOST secret missing) — failing back to torrent" >&2
+            if [ "$(jq -r .magnet <<<"$P")" = "null" ] || [ -z "$(jq -r .magnet <<<"$P")" ]; then
+              echo "no torrent fallback in payload" >&2; exit 1
+            fi
+            mkdir -p work
+            aria2c --seed-time=0 --dir=work --console-log-level=warn \
+              --bt-stop-timeout=900 "$(jq -r .magnet <<<"$P")"
+            exit 0
+          fi
+          sudo apt-get install -y -qq nzbget
+          mkdir -p work
+          # The Newznab adapter's magnetOrUrl field carries the NZB url.
+          curl -fsSL "$(jq -r .magnet <<<"$P")" -o work/release.nzb
+          nzbget -o outputmode=log -o server1.host="$USENET_HOST" \
+                 -o server1.username="$USENET_USER" -o server1.password="$USENET_PASS" \
+                 -o server1.encryption=yes -o severtimeout=120 -o diroutput="$PWD/work" \
+                 -o append=false work/release.nzb || {
+            echo "usenet download failed — trying torrent fallback" >&2
+            if [ -n "$(jq -r .magnet <<<"$P")" ] && [ "$(jq -r .magnet <<<"$P")" != "null" ] && ! test -f work/*.mkv -o -f work/*.mp4 2>/dev/null; then
+              aria2c --seed-time=0 --dir=work --console-log-level=warn --bt-stop-timeout=900 "$(jq -r .magnet <<<"$P")" || true
+            fi
+          }
+          # Retry-able Usenet failure without a working fallback → tell the
+          # user in the UI ("Usenet source failed — try a torrent").
+          if ! ls work/**/*.mp4 work/**/*.mkv work/*.mp4 work/*.mkv >/dev/null 2>&1; then
+            bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" acquire failed 0.2 "Usenet source failed — try a torrent" "usenet download failed"
+            exit 1
+          fi
+
+      - name: Pick largest media file (remux MKV to MP4 when possible)
+        id: pick
+        run: |
+          set -euo pipefail
+          ORIG=$(find work -type f \( -name '*.mp4' -o -name '*.mkv' -o -name '*.m4v' -o -name '*.webm' \) -printf '%s %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
+          if [ -z "$ORIG" ]; then echo "no media file found" >&2; exit 1; fi
+          echo "picked: $ORIG"
+          MEDIA="$ORIG"
+          if [[ "$MEDIA" == *.mkv ]]; then
+            if ffmpeg -y -loglevel error -i "$MEDIA" -c copy work/remuxed.mp4; then
+              MEDIA=work/remuxed.mp4
+              echo "remuxed to MP4 (stream copy)"
+            else
+              echo "remux failed, keeping original container"
+            fi
+          fi
+          SIZE=$(stat -c%s "$MEDIA")
+          echo "media=$MEDIA" >> "$GITHUB_OUTPUT"
+          echo "orig=$ORIG" >> "$GITHUB_OUTPUT"
+          echo "MEDIA_PATH=$MEDIA" >> "$GITHUB_ENV"
+          echo "ORIG_PATH=$ORIG" >> "$GITHUB_ENV"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      # ---- ffprobe pass (UPDATE 3b / 6g / 6o / 6q): chapters, HDR format,
+      #      runtime and season/episode parsed from the release name. ---------
+      - name: Probe metadata (chapters, HDR, runtime, S/E)
+        id: probe
+        run: |
+          set -euo pipefail
+          MEDIA="$MEDIA_PATH"
+          RELNAME="$(jq -r .releaseName <<<"$P")"
+          FNAME="$(jq -r '.fileName // ""' <<<"$P")"
+          # v17 pack-file pick: the inner file name ("Show.S01E05.mkv") is the
+          # precise S/E + HDR carrier — a season pack's release name has no
+          # episode marker at all.
+          PARSE_NAME="$FNAME"
+          [ -z "$PARSE_NAME" ] && PARSE_NAME="$RELNAME"
+
+          CHAPTERS=$(ffprobe -v quiet -print_format json -show_chapters "$MEDIA" \
+            | jq -c '[.chapters[]? | {start_ms: ((.start_time|tonumber)*1000|floor), end_ms: ((.end_time|tonumber)*1000|floor), title: (.tags.title // "")}]')
+
+          TRANSFER=$(ffprobe -v quiet -select_streams v:0 -show_entries stream=color_transfer,color_primaries -of csv=p=0 "$MEDIA" | head -1 || true)
+          HDR=""
+          if printf '%s' "$TRANSFER" | grep -qi 'smpte2084'; then HDR="hdr10"; fi
+          if printf '%s' "$FNAME $RELNAME" | grep -qi 'hdr10+'; then HDR="hdr10+"; fi
+          if printf '%s' "$FNAME $RELNAME" | grep -qi 'hdr10'; then HDR="${HDR:-hdr10}"; fi
+          if printf '%s' "$FNAME $RELNAME$TRANSFER" | grep -qi 'dolby.vision\|arib-std-b67\|dvh'; then HDR="dolby_vision"; fi
+
+          RUNTIME=$(ffprobe -v quiet -show_entries format=duration -of csv=p=0 "$MEDIA" | head -1 | awk '{printf "%d", $1/60}')
+
+          SEASON=$(printf '%s' "$PARSE_NAME" | grep -oiE '[. _-]s[0-9]{1,2}e[0-9]{1,3}[. _-]' | head -1 | sed -E 's/[^0-9]//g' | cut -c1-2 | sed 's/^0*//' || true)
+          EPISODE=$(printf '%s' "$PARSE_NAME" | grep -oiE '[. _-]s[0-9]{1,2}e[0-9]{1,3}[. _-]' | head -1 | sed -E 's/[^0-9]//g' | cut -c3-5 | sed 's/^0*//' || true)
+          [ -z "$SEASON" ] && SEASON=null || SEASON=$(echo "$SEASON" | jq -R .)
+          [ -z "$EPISODE" ] && EPISODE=null || EPISODE=$(echo "$EPISODE" | jq -R .)
+
+          {
+            echo "chapters=$CHAPTERS"
+            echo "hdr=$HDR"
+            echo "runtime=$RUNTIME"
+            echo "season=$SEASON"
+            echo "episode=$EPISODE"
+          } >> "$GITHUB_OUTPUT"
+          echo "probe: hdr='$HDR' runtime=${RUNTIME}min season=$SEASON episode=$EPISODE chapters=$(echo "$CHAPTERS" | jq length)"
+
+      # ---- UPDATE 13: extract EVERY track of the ORIGINAL container with
+      #      stream copy (no transcode): each video / audio / subtitle
+      #      stream becomes its own file. Runs on the pre-remux file because
+      #      MKV->MP4 drops every non-MP4-compatible track. The manifest
+      #      also names THE transcription audio track (EN/English by title,
+      #      else the first audio stream). ---------------------------------------
+      - name: Extract every track (stream copy — UPDATE 13)
+        id: tracks
+        run: |
+          set -euo pipefail
+          python3 backend/actions/extract_tracks.py \
+            --media "$ORIG_PATH" \
+            --out-dir work/tracks \
+            --manifest work/tracks.json > >(tee -a "$RUNNER_TEMP/niva.log") 2>&1
+          echo "tracks: $(jq '.tracks | length' work/tracks.json) — transcribe audio: $(jq -r '.transcribeAudio // "(none)"' work/tracks.json)"
+
+      - name: Subtitles (transcribe + translate + original + transcript)
+        continue-on-error: true # the movie is still saved if AI fails
+        if: ${{ fromJSON(github.event.client_payload.makeSubtitle || 'false') }}
+        run: |
+          # UPDATE 13: transcribe the CHOSEN audio track only (the one whose
+          # title/language says EN or English, else the first) — the
+          # pre-extracted audio-only file, falling back to the muxed media.
+          TRANSCRIBE="work/tracks/$(jq -r '.transcribeAudio // empty' work/tracks.json)"
+          if [ ! -f "$TRANSCRIBE" ]; then
+            TRANSCRIBE="$MEDIA_PATH"
+          fi
+          echo "transcribing from: $TRANSCRIBE"
+          bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" transcribe running 0.3 "ASR + translation"
+          python3 backend/actions/subtitle_pipeline.py \
+            --media "$TRANSCRIBE" \
+            --out work/subs.srt \
+            --orig-out work/subs.orig.srt \
+            --transcript-out work/transcript.jsonl \
+            --groq-key "$(bash backend/actions/user-key.sh "$(jq -r .jobId <<<"$P")")" \
+            --target English 2> >(tee -a "$RUNNER_TEMP/niva.log" >&2)
+          bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" mirror running 0.6 "subtitles ready"
+
+      # ---- uploads are serialized into ONE Drive folder per title+
+      #      release (UPDATE 13): the muxed media first, then every
+      #      extracted track, then the subtitle sidecars, then manifest.json.
+      #      niva_drive.py exits 75 on a 403 upload-quota error: the job is
+      #      reported back as QUEUED (retryable-next-day) and the remaining
+      #      steps are skipped via the quota step output. -------------------------
+      - name: Upload to Google Drive (per-track folder — UPDATE 13)
+        id: drive
+        run: |
+          JOB=$(jq -r .jobId <<<"$P")
+          MEDIA="$MEDIA_PATH"
+          BASE=$(basename "$MEDIA")
+          TITLE_NAME=$(jq -r .titleName <<<"$P")
+          YEAR=$(jq -r '.year // 0' <<<"$P")
+          RELNAME=$(jq -r .releaseName <<<"$P")
+          # "Niva Media/<Name> (<year>) · <Release>/" — one folder, every track inside.
+          FOLDER=$(printf '%s (%s) · %s' "$TITLE_NAME" "$YEAR" "$RELNAME" \
+            | tr -d '\\/:*?"<>|' | tr -s ' ' | cut -c1-120)
+          echo "Drive folder: $FOLDER"
+          rm -f work/uploads.jsonl
+
+          upload() {  # stdout: JSON receipt; exit 75 = Drive upload quota (retry tomorrow)
+            python3 backend/actions/niva_drive.py upload --file "$1" --name "$2" --folder "$FOLDER" 2> >(tee -a "$RUNNER_TEMP/niva.log" >&2)
+          }
+
+          set +e
+          OUT=$(upload "$MEDIA" "$BASE")
+          CODE=$?
+          set -e
+          if [ "$CODE" = "75" ]; then
+            bash backend/actions/report.sh "$JOB" mirror queued 0.8 "Drive upload quota reached — retrying tomorrow"
+            echo "quota=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$CODE" != "0" ]; then
+            echo "drive upload failed (exit $CODE)" >&2
+            exit "$CODE"
+          fi
+          printf '%s\n' "$OUT" >> work/uploads.jsonl
+          bash backend/actions/report.sh "$JOB" mirror running 0.8 "video uploaded to Drive"
+
+          # UPDATE 13 — every extracted track gets its own Drive file (+ link).
+          if [ -f work/tracks.json ]; then
+            while IFS= read -r TFILE; do
+              [ -n "$TFILE" ] || continue
+              set +e
+              OUT=$(upload "work/tracks/$TFILE" "$TFILE")
+              CODE=$?
+              set -e
+              if [ "$CODE" = "75" ]; then
+                bash backend/actions/report.sh "$JOB" mirror queued 0.85 "Drive upload quota reached — retrying tomorrow"
+                echo "quota=1" >> "$GITHUB_OUTPUT"
+                exit 0
+              elif [ "$CODE" != "0" ]; then
+                exit "$CODE"
+              fi
+              printf '%s\n' "$OUT" >> work/uploads.jsonl
+            done < <(jq -r '.tracks[] | select(.file != null) | .file' work/tracks.json)
+          fi
+          bash backend/actions/report.sh "$JOB" mirror running 0.9 "tracks uploaded to Drive"
+
+          for SIDE in subs.srt:"${BASE%.*}.srt" subs.orig.srt:"${BASE%.*}.orig.srt" transcript.jsonl:"${BASE%.*}.transcript.jsonl"; do
+            LOCAL="${SIDE%%:*}"; NAME="${SIDE#*:}"
+            [ -f "work/$LOCAL" ] || continue
+            set +e
+            OUT=$(upload "work/$LOCAL" "$NAME")
+            CODE=$?
+            set -e
+            if [ "$CODE" = "75" ]; then
+              bash backend/actions/report.sh "$JOB" mirror queued 0.92 "Drive upload quota reached — retrying tomorrow"
+              echo "quota=1" >> "$GITHUB_OUTPUT"
+              exit 0
+            elif [ "$CODE" != "0" ]; then
+              exit "$CODE"
+            fi
+            printf '%s\n' "$OUT" >> work/uploads.jsonl
+          done
+
+          # manifest.json — the folder's table of contents (track list with
+          # Drive ids) + the slim release tracks for the worker callback.
+          python3 backend/actions/build_manifest.py \
+            --manifest work/tracks.json \
+            --uploads work/uploads.jsonl \
+            --drive-manifest work/manifest.json \
+            --release-tracks work/release_tracks.json
+          set +e
+          OUT=$(upload work/manifest.json manifest.json)
+          CODE=$?
+          set -e
+          if [ "$CODE" = "75" ]; then
+            bash backend/actions/report.sh "$JOB" mirror queued 0.96 "Drive upload quota reached — retrying tomorrow"
+            echo "quota=1" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [ "$CODE" != "0" ]; then
+            exit "$CODE"
+          fi
+          bash backend/actions/report.sh "$JOB" mirror running 0.95 "Drive upload complete (media + tracks + manifest)"
+
+      - name: Index transcript for search (UPDATE 10)
+        if: ${{ fromJSON(github.event.client_payload.makeSubtitle || 'false') && steps.drive.outputs.quota != '1' }}
+        run: |
+          if [ -f work/transcript.jsonl ]; then
+            bash backend/actions/transcript-sync.sh \
+              "$(jq -r .titleId <<<"$P")" \
+              work/transcript.jsonl \
+              "${{ steps.probe.outputs.season }}" \
+              "${{ steps.probe.outputs.episode }}" || echo "transcript sync skipped"
+          fi
+
+      - name: Finalize (worker callback)
+        if: steps.drive.outputs.quota != '1'
+        env:
+          P_CHAPTERS: ${{ steps.probe.outputs.chapters }}
+          P_HDR: ${{ steps.probe.outputs.hdr }}
+          P_RUNTIME: ${{ steps.probe.outputs.runtime }}
+          P_SEASON: ${{ steps.probe.outputs.season }}
+          P_EPISODE: ${{ steps.probe.outputs.episode }}
+        run: |
+          [ -f work/release_tracks.json ] || echo '[]' > work/release_tracks.json
+          FILES_JSON=$(jq -sc . work/uploads.jsonl)
+          bash backend/actions/finalize.sh \
+            "$(jq -r .jobId <<<"$P")" \
+            "$(jq -r .titleId <<<"$P")" \
+            "$(jq -r .titleName <<<"$P")" \
+            "$(jq -r '.year // 0' <<<"$P")" \
+            "$(jq -r .releaseName <<<"$P")" \
+            "$(basename "$MEDIA_PATH")" \
+            "${{ steps.pick.outputs.size }}" \
+            "$([ -f work/subs.srt ] && echo true || echo false)" \
+            "$FILES_JSON" \
+            "$P_CHAPTERS" \
+            "$P_HDR" \
+            "$P_RUNTIME" \
+            "$P_SEASON" \
+            "$P_EPISODE" \
+            "$(cat work/release_tracks.json)"
+
+      - name: Report failure
+        if: failure()
+        run: |
+          export LOG_TAIL="$(tail -c 8000 "$RUNNER_TEMP/niva.log" 2>/dev/null | tr '\r' '\n' | tail -n 40)"
+          bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" finalize failed 1.0 "runner failed" "open Logs for details"
