@@ -20,6 +20,10 @@ import sys
 import time
 import urllib.request
 
+_opener = urllib.request.build_opener()
+_opener.addheaders = [("User-Agent", "niva-runner/1.0")]
+urllib.request.install_opener(_opener)
+
 GROQ_BASE = "https://api.groq.com/openai/v1"
 WHISPER_MODEL = "whisper-large-v3"
 TRANSLATE_MODEL = "llama-3.3-70b-versatile"
@@ -121,9 +125,10 @@ def extract_audio(media: str, workdir: str, audio_map: int = -1) -> str:
     os.makedirs(chunk_dir, exist_ok=True)
     say(f"extracting audio (ffmpeg, 10-minute chunks, stream copy -> wav)")
     cmd = ["ffmpeg", "-y", "-loglevel", "error"]
-    if audio_map >= 0:
+    cmd += ["-i", media]
+    if audio_map >= 0:  # an output option: must come after -i
         cmd += ["-map", f"0:a:{audio_map}"]
-    cmd += ["-i", media,
+    cmd += [
             "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
             "-f", "segment", "-segment_time", str(CHUNK_SECONDS),
             os.path.join(chunk_dir, "seg%03d.wav")]
