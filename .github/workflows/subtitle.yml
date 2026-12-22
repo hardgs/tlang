@@ -42,6 +42,9 @@ jobs:
       - name: Report running
         run: bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" transcribe running 0.1 "runner started"
 
+      - name: Check Google Drive
+        run: python3 backend/actions/niva_drive.py check 2> >(tee -a "$RUNNER_TEMP/niva.log" >&2)
+
       - name: Check AI key
         run: |
           if [ -z "$(bash backend/actions/user-key.sh "$(jq -r .jobId <<<"$P")")" ]; then
