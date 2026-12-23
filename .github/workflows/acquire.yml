@@ -41,9 +41,13 @@ jobs:
       P: ${{ toJSON(github.event.client_payload) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            backend/actions
       - id: p
         run: |
-          command -v aria2c >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq aria2; }
+          command -v aria2c >/dev/null || sudo apt-get install -y -qq aria2
           echo "episodes=$(python3 backend/actions/plan_episodes.py | tail -n 1)" >> "$GITHUB_OUTPUT"
   run:
     needs: plan
@@ -64,6 +68,10 @@ jobs:
       P: ${{ toJSON(github.event.client_payload) }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            backend/actions
 
       - name: Select this episode
         if: ${{ matrix.ep.index > 0 }}
@@ -76,9 +84,8 @@ jobs:
 
       - name: Install tools
         run: |
-          sudo rm -f /var/lib/man-db/auto-update
-          PKGS="aria2 ffmpeg"
-          sudo apt-get install -y -qq --no-install-recommends $PKGS || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $PKGS; }
+          # ubuntu-latest already ships ffmpeg; install aria2 only if missing (no apt update).
+          command -v aria2c >/dev/null 2>&1 || sudo apt-get install -y -qq --no-install-recommends aria2
 
       - name: Watch for cancel
         env:
@@ -112,16 +119,55 @@ jobs:
             FNAME="$(jq -r '.fileName // ""' <<<"$P")"
             echo "pack-file pick: only file #$IDX${FNAME:+ ($FNAME)} of the folder torrent downloads"
           fi
+          # v47 "supersonic" download flags: --disable-ipv6 (GitHub runners
+          # often lack usable IPv6 — tracker/DHT connects used to hang until
+          # their own timeouts), --bt-enable-lpd, more public trackers, and a
+          # lower metadata round-trip floor. BitTorrent throughput is peer-
+          # bound, so these cut DEAD TIME, not the transfer itself.
+          # v55: fetch the verified .torrent from itorrents.org first (HTTPS, ~1 s)
+          # so aria2 skips the metadata round-trip entirely. Fall back to magnet.
+          INFOHASH=$(printf '%s' "$P" | jq -r .magnet | grep -oE 'btih:[0-9a-fA-F]{40}' | head -1 | cut -d: -f2 | tr 'A-F' 'a-f')
+          TORRENT=""
+          if [ -n "$INFOHASH" ]; then
+            if curl -fsSL --max-time 15 --max-filesize 5242880 \
+                 "https://itorrents.org/torrent/${INFOHASH}.torrent" -o work/release.torrent 2>/dev/null; then
+              [ -s work/release.torrent ] && TORRENT="work/release.torrent"
+            fi
+          fi
+          if [ -n "$TORRENT" ]; then
+            echo "using cached metainfo: $TORRENT"
+            SRC="$TORRENT"
+          else
+            echo "metainfo mirror miss - using magnet metadata round-trip"
+            SRC="$(jq -r .magnet <<<"$P")"
+          fi
+          set +e
           aria2c --seed-time=0 --dir=work --console-log-level=warn --summary-interval=30 \
             --enable-dht=true --dht-entry-point=router.bittorrent.com:6881 \
+            --disable-ipv6=true --bt-enable-lpd=true \
             --follow-torrent=true --bt-save-metadata=true --file-allocation=none \
-            --max-connection-per-server=16 --split=16 --min-split-size=1M \
-            --bt-max-peers=200 --disk-cache=64M \
-            --bt-tracker="udp://tracker.opentrackr.org:1337/announce,udp://open.demonii.com:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce" \
-            --timeout=60 --connect-timeout=30 --max-tries=8 --retry-wait=15 \
-            --bt-stop-timeout=900 \
+            --bt-max-peers=150 --bt-request-peer-speed-limit=0 --disk-cache=64M \
+            --bt-tracker="udp://tracker.opentrackr.org:1337/announce,udp://open.demonii.com:1337/announce,udp://open.stealth.si:80/announce,udp://tracker.torrent.eu.org:451/announce,udp://exodus.desync.com:6969/announce,udp://tracker.dler.org:6969/announce,udp://open.tracker.cl:1337/announce" \
+            --bt-tracker-connect-timeout=10 --bt-tracker-timeout=15 \
+            --connect-timeout=15 --max-tries=8 --retry-wait=10 \
+            --bt-stop-timeout=300 \
             $SELECT \
-            "$(jq -r .magnet <<<"$P")" > >(tee -a "$RUNNER_TEMP/niva.log") 2>&1
+            "$SRC" > >(tee -a "$RUNNER_TEMP/niva.log") 2>&1
+          RC=$?
+          set -e
+          if [ $RC -ne 0 ]; then
+            case $RC in
+              7)  ERR="DOWNLOAD_INTERRUPTED (aria2 exit 7)" ;;
+              9)  ERR="DISK_SPACE_EXHAUSTED (aria2 exit 9)" ;;
+              10) ERR="INTEGRITY_FAILURE (piece hash mismatch)" ;;
+              19|20|21) ERR="METADATA_UNAVAILABLE (aria2 exit $RC)" ;;
+              25|28) ERR="TRACKER_UNAVAILABLE (aria2 exit $RC)" ;;
+              5)  ERR="DOWNLOAD_STALLED (aria2 exit 5: too slow / no peers)" ;;
+              *)  ERR="DOWNLOAD_FAILED (aria2 exit $RC)" ;;
+            esac
+            bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" acquire failed 0.2 "$ERR" "aria2 exit $RC"
+            exit $RC
+          fi
 
       - name: Download (Usenet via nzbget — UPDATE 9b)
         if: ${{ (github.event.client_payload.source || 'torrent') == 'newznab' }}
@@ -425,7 +471,9 @@ jobs:
       USENET_PASS: ${{ secrets.USENET_PASS }}
       P: ${{ toJSON(github.event.client_payload) }}
     steps:
-      - uses: actions/checkout@v4
       - run: |
+          JOB="$(jq -r .jobId <<<"$P")"
           if [ "${{ needs.run.result }}" = "success" ]; then S=done; D="library updated"; else S=failed; D="some episodes failed: Retry"; fi
-          bash backend/actions/report.sh "$(jq -r .jobId <<<"$P")" finalize "$S" 1.0 "$D"
+          BODY=$(jq -n --arg j "$JOB" --arg s finalize --arg st "$S" --argjson p 1.0 --arg d "$D" --arg e "" '{jobId:$j, stage:$s, status:$st, progress:$p, detail:$d, error:$e}')
+          SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$NIVA_INTERNAL_SECRET" -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')
+          curl -fsS --retry 2 -X POST "$NIVA_WORKER_URL/internal/job-update" -H "content-type: application/json" -H "x-niva-signature: $SIG" -d "$BODY" >/dev/null || true
